@@ -4,6 +4,9 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <algorithm>
+#include <cctype>
+
 #ifdef _WIN32
     #include <ws2tcpip.h>
 #else
@@ -47,45 +50,87 @@ static void cross_log(const std::string &message)
 #endif
 }
 
+static std::string to_lower(std::string text)
+{
+    std::ranges::transform(text, text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+static SSL_CTX *load_server_ctx(const char *cert_path, const char *key_path)
+{
+    /* https://docs.openssl.org/3.0/man3/SSL_CTX_new/#return-values */
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx)
+    {
+        print("The creation of a new SSL_CTX object failed.");
+        return nullptr;
+    }
+    /* https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/#return-values */
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(ctx) != 1)
+    {
+        print(std::format("certificate could not be loaded: {}", cert_path).c_str());
+        SSL_CTX_free(ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+static void print_certificate_expiry(SSL_CTX *ctx, const char *label)
+{
+    /* https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/#return-values */
+    X509 *cert = SSL_CTX_get0_certificate(ctx);
+    if (!cert)
+    {
+        print("SSL_CTX_get0_certificate() failed.");
+        return;
+    }
+    /* https://docs.openssl.org/3.2/man3/X509_get0_notBefore/#return-values */
+    const ASN1_TIME *notAfter = X509_get0_notAfter(cert);
+    if (notAfter == nullptr)
+    {
+        print("X509_get0_notAfter() failed.");
+        return;
+    }
+    int day, sec;
+    /* https://docs.openssl.org/1.0.2/man3/ASN1_TIME_set/#return-values */
+    if (ASN1_TIME_diff(&day, &sec, nullptr, notAfter) == 0)
+    {
+        print("ASN1_TIME_diff() failed.");
+        return;
+    }
+    print(std::format("{} certificate expires in {} days", label, day).c_str());
+}
+
+static int select_server_ctx(SSL *ssl, int *, void *arg)
+{
+    const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (servername != nullptr && to_lower(servername) == "gtadr.yoruakio.xyz")
+    {
+        SSL_set_SSL_CTX(ssl, static_cast<SSL_CTX *>(arg));
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
 void https::listener()
 {
     OpenSSL_add_all_algorithms();
     SSL_load_error_strings();
     constexpr int enable = 1;
 
-    /* https://docs.openssl.org/3.0/man3/SSL_CTX_new/#return-values */
-    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    if (!ctx)
+    SSL_CTX *ctx = load_server_ctx("resources/ctx/server.legacy.crt", "resources/ctx/server.legacy.key");
+    SSL_CTX *public_ctx = load_server_ctx("resources/ctx/server.crt", "resources/ctx/server.key");
+    if (!ctx || !public_ctx)
     {
-        print("The creation of a new SSL_CTX object failed.");
+        SSL_CTX_free(ctx);
+        SSL_CTX_free(public_ctx);
+        return;
     }
-    /* https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/#return-values */
-    if (SSL_CTX_use_certificate_file(ctx, "resources/ctx/server.crt", SSL_FILETYPE_PEM) != 1 ||
-        SSL_CTX_use_PrivateKey_file(ctx, "resources/ctx/server.key", SSL_FILETYPE_PEM)  != 1)
-    {
-        print("certificate could not be loaded.");
-    }
-    else {
-        /* https://docs.openssl.org/master/man3/SSL_CTX_use_certificate/#return-values */
-        X509 *cert = SSL_CTX_get0_certificate(ctx);
-        if (!cert)
-        {
-            print("SSL_CTX_get0_certificate() failed.");
-        }
-        /* https://docs.openssl.org/3.2/man3/X509_get0_notBefore/#return-values */
-        const ASN1_TIME *notAfter = X509_get0_notAfter(cert);
-        if (notAfter == nullptr)
-        {
-            print("X509_get0_notAfter() failed.");
-        }
-        int day, sec;
-        /* https://docs.openssl.org/1.0.2/man3/ASN1_TIME_set/#return-values */
-        if (ASN1_TIME_diff(&day, &sec, nullptr, notAfter) == 0)
-        {
-            print("ASN1_TIME_diff() failed.");
-        }
-        print(std::format("certificate expires in {} days", day).c_str());
-    }
+    SSL_CTX_set_tlsext_servername_callback(ctx, select_server_ctx);
+    SSL_CTX_set_tlsext_servername_arg(ctx, public_ctx);
+    print_certificate_expiry(public_ctx, "public");
+    print_certificate_expiry(ctx, "legacy");
     
 #ifdef SIGPIPE // @note unix
     std::signal(SIGPIPE, SIG_IGN);

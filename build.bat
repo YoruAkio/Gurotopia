@@ -14,7 +14,7 @@ if exist ".git" (
 
 net session >nul 2>&1
 if %errorlevel% == 0 (
-    certutil -addstore -f "ROOT" %gurotopia%/resources/ctx/server.crt
+    certutil -addstore -f "ROOT" %gurotopia%/resources/ctx/server.legacy.crt
     
 ) else (
     echo warning: run as admin to add certificate to CA
